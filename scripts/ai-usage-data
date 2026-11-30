@@ -1,0 +1,495 @@
+#!/usr/bin/env python3
+"""ai-usage-data: fetch remaining quota for Claude / Codex / Antigravity and write ~/.ai-usage/usage.json.
+
+Usage:
+  ai-usage-data refresh [--force] [--no-notify]   Fetch once (skipped if called again within 30 s; --force overrides)
+  ai-usage-data coupon add "YYYY-MM-DD HH:MM"     Manually add a Codex reset coupon (only needed when auto-fetch fails)
+  ai-usage-data coupon rm <expires_at epoch>      Remove a manually added coupon
+  ai-usage-data notify-test                       Send a test "coupon expiring soon" notification using fake data
+
+Environment:
+  AI_USAGE_DIR    Data directory (default: ~/.ai-usage)
+
+Rules: credentials / tokens are never printed, written to disk, or included in error messages.
+Every percentage is "% remaining" (100 = just reset, 0 = used up).
+Compatible with the macOS system /usr/bin/python3 (3.9); standard library only.
+"""
+import json
+import os
+import re
+import select
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+
+DIR = os.path.expanduser(os.environ.get("AI_USAGE_DIR", "~/.ai-usage"))
+USAGE = os.path.join(DIR, "usage.json")
+MANUAL_COUPONS = os.path.join(DIR, "coupons.json")
+NOTIFIED = os.path.join(DIR, "notified.json")
+ACCOUNTS = os.path.join(DIR, "accounts.json")  # optional, user-created: {"email": "short label"}
+
+THROTTLE_SEC = 30
+NOTIFY_WITHIN_SEC = 24 * 3600
+CODEX_BINS = ["/opt/homebrew/bin/codex", "/usr/local/bin/codex",
+              "/Applications/ChatGPT.app/Contents/Resources/codex",
+              "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+              "/Applications/Codex.app/Contents/Resources/codex"]
+
+
+# ── Helpers ────────────────────────────────────────────
+def now():
+    return int(time.time())
+
+
+def load(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save(path, data):
+    os.makedirs(DIR, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def iso_to_epoch(s):
+    s = re.sub(r"\.\d+", "", s).replace("Z", "+00:00")
+    return int(datetime.fromisoformat(s).timestamp())
+
+
+def clamp(v):
+    return max(0, min(100, int(round(v))))
+
+
+def http_json(url, headers, data=None, context=None, timeout=15):
+    req = urllib.request.Request(url, data=data, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout, context=context) as r:
+        return json.loads(r.read())
+
+
+def account_label(email):
+    """Short display label for an account: ~/.ai-usage/accounts.json override, else the email's local part."""
+    if not email:
+        return ""
+    labels = load(ACCOUNTS, {})
+    if isinstance(labels, dict) and isinstance(labels.get(email), str) and labels[email]:
+        return labels[email]
+    return email.split("@")[0] or "?"
+
+
+class NotLogin(Exception):
+    """Keychain item exists but is not a Claude account login (e.g. only an MCP plugin OAuth) -> skip it."""
+
+
+class FetchError(Exception):
+    """Human-readable error for the panel (never contains credentials)."""
+
+
+# ── Claude ─────────────────────────────────────────────
+def claude_services():
+    """Names of all Claude Code login items in the Keychain (reads attributes only, not secrets)."""
+    out = subprocess.run(["security", "dump-keychain"], capture_output=True, text=True).stdout
+    names = set(re.findall(r'"svce"<blob>="(Claude Code-credentials[^"]*)"', out))
+    return sorted(names)
+
+
+def claude_token(service):
+    r = subprocess.run(["security", "find-generic-password", "-s", service, "-w"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise FetchError("Can't read Keychain (access not allowed?)")
+    try:
+        d = json.loads(r.stdout)
+    except ValueError:
+        raise FetchError("Unrecognized Keychain item format")
+    if isinstance(d, dict) and "claudeAiOauth" not in d:
+        raise NotLogin()
+    try:
+        return d["claudeAiOauth"]["accessToken"]
+    except (TypeError, KeyError):
+        raise FetchError("Unrecognized Keychain item format")
+
+
+def claude_headers(token):
+    return {"Authorization": "Bearer " + token, "anthropic-beta": "oauth-2025-04-20",
+            "User-Agent": "usagebar/0.1"}
+
+
+CLAUDE_TIER = os.path.join(DIR, "claude-tier.json")  # {service: {email, paid, checked}} cache to avoid hammering the API
+TIER_TTL_SEC = 6 * 3600
+
+
+def claude_account_info(service, token, tiers):
+    t = now()
+    cached = tiers.get(service) or {}
+    if cached.get("email") and t - cached.get("checked", 0) < TIER_TTL_SEC and "paid" in cached:
+        return account_label(cached["email"]), bool(cached["paid"])
+    prof = http_json("https://api.anthropic.com/api/oauth/profile", claude_headers(token))
+    acct = prof.get("account") or {}
+    org = prof.get("organization") or {}
+    email = acct.get("email") or cached.get("email") or ""
+    org_type = (org.get("organization_type") or "").lower()
+    paid = bool(acct.get("has_claude_pro") or acct.get("has_claude_max") or (org_type and org_type != "claude_free"))
+    tiers[service] = {"email": email, "paid": paid, "checked": t}
+    return account_label(email) or "?", paid
+
+
+def fetch_claude():
+    tiers = load(CLAUDE_TIER, {})
+    result = []
+    services = claude_services()
+    if not services:
+        return []  # not logged in / not installed: don't show an error row
+    for svc in services:
+        p = {"id": "claude:" + svc, "name": "Claude",
+             "account": account_label((tiers.get(svc) or {}).get("email", ""))}
+        try:
+            tok = claude_token(svc)
+            label, paid = claude_account_info(svc, tok, tiers)
+            p["account"] = label
+            if not paid:
+                # Free plan / cancelled subscription: skip silently; re-checked every 6 hours
+                continue
+            d = http_json("https://api.anthropic.com/api/oauth/usage", claude_headers(tok))
+            fh, sd = d.get("five_hour"), d.get("seven_day")
+            if not isinstance(fh, dict) or not isinstance(sd, dict):
+                tiers[svc] = {"email": (tiers.get(svc) or {}).get("email", ""), "paid": False, "checked": now()}
+                continue
+            p["items"] = [
+                {"label": "5h", "remaining": clamp(100 - fh["utilization"]),
+                 "resets_at": iso_to_epoch(fh["resets_at"])},
+                {"label": "7d", "remaining": clamp(100 - sd["utilization"]),
+                 "resets_at": iso_to_epoch(sd["resets_at"])},
+            ]
+            p["fetched"] = now()
+        except NotLogin:
+            continue
+        except (FetchError, urllib.error.URLError, KeyError, TypeError, ValueError, OSError) as e:
+            if tiers.get(svc, {}).get("paid") is False:
+                continue
+            p["error"] = str(e) if isinstance(e, FetchError) else (
+                "Login expired (open Claude Code once to renew it)"
+                if isinstance(e, urllib.error.HTTPError) and e.code == 401
+                else "Can't reach Anthropic (%s)" % type(e).__name__)
+        result.append(p)
+    save(CLAUDE_TIER, tiers)
+    return result
+
+
+# ── Codex ──────────────────────────────────────────────
+def codex_bin():
+    for b in CODEX_BINS:
+        if os.access(b, os.X_OK):
+            return b
+    raise FetchError("codex executable not found")
+
+
+def codex_rpc(method, timeout=25):
+    p = subprocess.Popen([codex_bin(), "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, text=True, env=dict(os.environ, LC_ALL="en_US.UTF-8"))
+
+    def send(o):
+        p.stdin.write(json.dumps(o) + "\n")
+        p.stdin.flush()
+
+    def recv(want, deadline):
+        while time.time() < deadline:
+            r, _, _ = select.select([p.stdout], [], [], 1)
+            if not r:
+                continue
+            line = p.stdout.readline()
+            if not line:
+                break
+            try:
+                m = json.loads(line)
+            except ValueError:
+                continue
+            if m.get("id") == want:
+                return m
+        raise FetchError("codex did not respond (timeout)")
+
+    try:
+        end = time.time() + timeout
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+              "params": {"clientInfo": {"name": "usagebar", "version": "0.1"}}})
+        recv(1, end)
+        send({"jsonrpc": "2.0", "method": "initialized"})
+        send({"jsonrpc": "2.0", "id": 2, "method": method, "params": {}})
+        m = recv(2, end)
+        if "error" in m:
+            raise FetchError("codex returned an error: %s" % (m["error"].get("message") or "")[:80])
+        return m["result"]
+    finally:
+        p.kill()
+        p.wait()
+
+
+def fetch_codex():
+    p = {"id": "codex", "name": "Codex", "account": ""}
+    try:
+        res = codex_rpc("account/rateLimits/read")
+        rl = res["rateLimits"]
+        p["account"] = rl.get("planType") or ""
+        p["items"] = []
+        for key, label in (("primary", "5h"), ("secondary", "7d")):
+            w = rl.get(key)
+            if w:
+                p["items"].append({"label": label, "remaining": clamp(100 - w["usedPercent"]),
+                                   "resets_at": int(w["resetsAt"])})
+        credits = (res.get("rateLimitResetCredits") or {}).get("credits")
+        if credits is not None:
+            p["coupons"] = sorted(
+                [{"expires_at": int(c["expiresAt"]), "title": c.get("title") or "Reset credit"}
+                 for c in credits if c.get("status") == "available"],
+                key=lambda c: c["expires_at"])
+            p["coupons_source"] = "auto"
+        p["fetched"] = now()
+    except (FetchError, KeyError, ValueError, OSError) as e:
+        p["error"] = str(e) if isinstance(e, FetchError) else "Unrecognized codex response (%s)" % type(e).__name__
+    return [p]
+
+
+def fill_manual_coupons(providers):
+    """No coupons fetched automatically and none to carry over from last round -> use manually entered ones."""
+    for p in providers:
+        if p["id"] == "codex" and "coupons" not in p:
+            manual = [c for c in load(MANUAL_COUPONS, []) if c["expires_at"] > now()]
+            p["coupons"] = sorted(manual, key=lambda c: c["expires_at"])
+            p["coupons_source"] = "manual"
+
+
+# ── Antigravity ────────────────────────────────────────
+# Antigravity 2.34+ no longer passes the connection token on the command line; it is read from
+# ~/.gemini/antigravity/daemon/hub_<port>.json instead (older versions: parsed from `ps`).
+# Multiple accounts: the app is signed in to one account at a time. The signed-in account is fetched live;
+# other accounts keep the numbers from their last sign-in ("cached").
+# Optional config ~/.ai-usage/antigravity.json:
+#   {"main": "<email listed first>", "alias": {"<email>": "<short name>"}, "hide": ["<email>", ...]}
+AG_CFG = os.path.join(DIR, "antigravity.json")
+AG_SNAP = os.path.join(DIR, "antigravity-snap.json")   # {email: provider snapshot}
+AG_DAEMON = os.path.expanduser("~/.gemini/antigravity/daemon")
+AG_DEFAULT_CFG = {"main": "", "alias": {}, "hide": []}
+
+
+def ag_connections():
+    """Return [(https_port, csrf)]: newer versions read the daemon file, older ones the command line."""
+    out = []
+    try:
+        for fn in sorted(os.listdir(AG_DAEMON)):
+            if fn.startswith("hub_") and fn.endswith(".json"):
+                d = load(os.path.join(AG_DAEMON, fn), {})
+                if d.get("csrfToken") and d.get("httpsPort"):
+                    try:
+                        os.kill(int(d.get("pid", 0)), 0)   # only use the one that's still alive
+                    except (OSError, ValueError):
+                        continue
+                    out.append((d["httpsPort"], d["csrfToken"]))
+    except OSError:
+        pass
+    if out:
+        return out
+    ps = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
+    line = next((l for l in ps.splitlines()
+                 if "Antigravity.app/Contents/Resources/bin/language_server" in l), None)
+    if not line:
+        raise FetchError("Antigravity is not running")
+    m = re.search(r"--csrf_token[= ](\S+)", line)
+    if not m:
+        raise FetchError("Antigravity connection token not found")
+    ls = subprocess.run(["lsof", "-nP", "-a", "-p", line.split()[0], "-iTCP", "-sTCP:LISTEN"],
+                        capture_output=True, text=True).stdout
+    return [(port, m.group(1)) for port in sorted(set(re.findall(r":(\d+) \(LISTEN\)", ls)))]
+
+
+def ag_short(email, cfg):
+    return cfg.get("alias", {}).get(email) or account_label(email)
+
+
+def fetch_antigravity_live():
+    """Fetch the currently signed-in account; returns (email, provider)."""
+    p = {"name": "Antigravity", "account": ""}
+    email = ""
+    try:
+        conns = ag_connections()
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE  # local self-signed certificate; only ever connects to 127.0.0.1
+        body = json.dumps({"metadata": {"ideName": "antigravity", "extensionName": "antigravity", "locale": "en"}}).encode()
+        data = None
+        for port, csrf in conns:
+            try:
+                data = http_json("https://127.0.0.1:%s/exa.language_server_pb.LanguageServerService/GetUserStatus" % port,
+                                 {"Content-Type": "application/json", "Connect-Protocol-Version": "1",
+                                  "X-Codeium-Csrf-Token": csrf}, data=body, context=ctx, timeout=5)
+                break
+            except (urllib.error.URLError, OSError, ValueError):
+                continue
+        if data is None:
+            raise FetchError("Antigravity language server did not respond")
+        us = data["userStatus"]
+        email = (us.get("email") or "").lower()
+        p["tier"] = ((us.get("userTier") or {}).get("name") or "").replace("Google AI ", "")
+        groups = {}
+        for cfg in us["cascadeModelConfigData"]["clientModelConfigs"]:
+            q = cfg.get("quotaInfo")
+            if not q:
+                continue
+            g = "Gemini" if cfg.get("label", "").startswith(("Gemini", "Orchestrator")) else "Claude/GPT"
+            rem = clamp(float(q.get("remainingFraction", 0)) * 100)
+            rst = iso_to_epoch(q["resetTime"]) if q.get("resetTime") else 0
+            cur = groups.get(g)
+            if cur is None or rem < cur["remaining"] or (rem == cur["remaining"] and rst < cur["resets_at"]):
+                groups[g] = {"label": g, "remaining": rem, "resets_at": rst}
+        p["items"] = [groups[g] for g in ("Gemini", "Claude/GPT") if g in groups]
+        p["fetched"] = now()
+    except (FetchError, KeyError, ValueError, StopIteration, OSError) as e:
+        p["error"] = str(e) if isinstance(e, FetchError) else "Unrecognized Antigravity response (%s)" % type(e).__name__
+    return email, p
+
+
+def fetch_antigravity():
+    cfg = dict(AG_DEFAULT_CFG)
+    cfg.update(load(AG_CFG, {}))
+    main = (cfg.get("main") or "").lower()
+    hide = {h.lower() for h in cfg.get("hide", [])}
+    snaps = load(AG_SNAP, {})
+    email, live = fetch_antigravity_live()
+    if email and live.get("items"):
+        snaps[email] = {k: live[k] for k in ("items", "fetched", "tier") if k in live}
+        save(AG_SNAP, snaps)
+    if not main:
+        # No main account configured: the signed-in account (or the first one ever seen) is the main one
+        main = email or (sorted(snaps)[0] if snaps else "")
+
+    def mk(em, src, cached):
+        short = ag_short(em, cfg)
+        p = {"id": "antigravity" if em == main or not em else "antigravity:" + short,
+             "name": "Antigravity", "account": short}
+        for k in ("items", "fetched", "error"):
+            if k in src:
+                p[k] = src[k]
+        if cached:
+            p["cached"] = True
+            p.pop("error", None)
+            p["note"] = "Not signed in; numbers from last sign-in at %s" % \
+                datetime.fromtimestamp(src.get("fetched", 0)).strftime("%m/%d %H:%M")
+        return p
+
+    out = []
+    if not email:                       # fetch failed (not running / broken): main row carries the error; merge_previous keeps last numbers
+        if main and main in snaps:
+            live = dict(snaps[main], error=live.get("error", "Antigravity is not running"))
+        out.append(mk(main, live, False))
+        email = main
+    else:
+        out.append(mk(email, live, False))
+    for em in sorted(snaps, key=lambda e: (e != main, e)):
+        if em != email and em not in hide:
+            out.append(mk(em, snaps[em], True))
+    if out and out[0]["id"] != "antigravity" and len(out) > 1 and out[1]["account"] == ag_short(main, cfg):
+        out[0], out[1] = out[1], out[0]  # keep the main account first even when it's not signed in
+    return out
+
+
+# ── Notifications ──────────────────────────────────────
+def notify(title, message):
+    script = "display notification %s with title %s sound name \"default\"" % (
+        json.dumps(message, ensure_ascii=False), json.dumps(title, ensure_ascii=False))
+    subprocess.run(["osascript", "-e", script], capture_output=True)
+
+
+def fmt_time(ts):
+    return datetime.fromtimestamp(ts).strftime("%m/%d %H:%M")
+
+
+def check_coupons(coupons, notified_path=NOTIFIED):
+    """Coupons expiring within 24 h that haven't been notified yet -> one combined notification; at most once per coupon."""
+    sent = load(notified_path, []) if notified_path else []
+    t = now()
+    due = [c for c in coupons if 0 < c["expires_at"] - t <= NOTIFY_WITHIN_SEC and c["expires_at"] not in sent]
+    if due:
+        when = ", ".join(fmt_time(c["expires_at"]) for c in due)
+        notify("Codex reset credits expiring soon",
+               "%d expiring at %s (%d total). Use them before they're gone." % (len(due), when, len(coupons)))
+        sent = [s for s in sent if s > t - 7 * 86400] + [c["expires_at"] for c in due]
+        if notified_path:
+            save(notified_path, sent)
+    return due
+
+
+# ── Main flow ──────────────────────────────────────────
+def merge_previous(new, old_by_id):
+    """A provider failed this round: keep last round's numbers and timestamp, and attach the error reason."""
+    out = []
+    for p in new:
+        if "error" in p and p["id"] in old_by_id:
+            prev = old_by_id[p["id"]]
+            for k in ("items", "fetched", "account", "coupons", "coupons_source"):
+                if prev.get(k) and not p.get(k):
+                    p[k] = prev[k]
+            if "coupons" in p:  # drop expired coupons carried over from last round
+                p["coupons"] = [c for c in p["coupons"] if c["expires_at"] > now()]
+        out.append(p)
+    return out
+
+
+def refresh(force=False, do_notify=True):
+    old = load(USAGE, {})
+    if not force and now() - old.get("updated", 0) < THROTTLE_SEC:
+        return old
+    providers = []
+    for fn in (fetch_claude, fetch_codex, fetch_antigravity):
+        try:
+            providers += fn()
+        except Exception as e:  # one broken provider must not take down the others
+            providers.append({"id": fn.__name__[6:], "name": fn.__name__[6:].capitalize(),
+                              "error": "Unexpected error (%s)" % type(e).__name__})
+    providers = merge_previous(providers, {p["id"]: p for p in old.get("providers", [])})
+    fill_manual_coupons(providers)
+    data = {"updated": now(), "providers": providers}
+    save(USAGE, data)
+    if do_notify:
+        for p in providers:
+            if p.get("coupons"):
+                check_coupons(p["coupons"])
+    return data
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "refresh"
+    if cmd == "refresh":
+        d = refresh(force="--force" in argv, do_notify="--no-notify" not in argv)
+        print(json.dumps(d, ensure_ascii=False, indent=1))
+    elif cmd == "coupon" and len(argv) >= 4 and argv[2] == "add":
+        ts = int(datetime.strptime(argv[3], "%Y-%m-%d %H:%M").timestamp())
+        cs = load(MANUAL_COUPONS, [])
+        cs.append({"expires_at": ts, "title": "Added manually"})
+        save(MANUAL_COUPONS, sorted(cs, key=lambda c: c["expires_at"]))
+        print("Added; expires %s" % fmt_time(ts))
+    elif cmd == "coupon" and len(argv) >= 4 and argv[2] == "rm":
+        ts = int(argv[3])
+        save(MANUAL_COUPONS, [c for c in load(MANUAL_COUPONS, []) if c["expires_at"] != ts])
+        print("Removed")
+    elif cmd == "notify-test":
+        fake = [{"expires_at": now() + 2 * 3600, "title": "Test"}, {"expires_at": now() + 9 * 86400, "title": "Test"}]
+        due = check_coupons(fake, notified_path=None)
+        print("Notified about %d coupon(s) (expected 1: the one expiring in 2 hours)" % len(due))
+    elif cmd in ("-h", "--help", "help"):
+        print(__doc__)
+    else:
+        print(__doc__)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

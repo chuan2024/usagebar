@@ -1,0 +1,13 @@
+# SwiftPM / build output
+.build/
+build/
+*.app/
+*.app
+.swiftpm/
+
+# Python
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
