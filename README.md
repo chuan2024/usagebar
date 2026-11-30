@@ -2,7 +2,7 @@
 
 A tiny macOS menu-bar app that shows how much of your **Claude**, **Codex** and **Antigravity** usage quota is left.
 
-- The menu bar shows the single **lowest remaining %** across all providers (e.g. `Cx 18%`). It turns orange below 20%, red below 10%, and gray when data is stale.
+- The menu bar shows the single **lowest remaining %** across all providers (e.g. `Cl 15%`). It turns orange below 20%, red below 10%, and gray when data is stale.
 - Click it to see a ring per usage window (Claude / Codex 5-hour and 7-day windows, Antigravity model groups) with **reset countdowns**.
 - Codex **reset credits** are listed with their expiry dates, and you get a **macOS notification 24 hours before** a credit expires (once per credit).
 
